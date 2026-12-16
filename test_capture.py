@@ -45,6 +45,21 @@ class CaptureTest(unittest.TestCase):
             time.sleep(.01)
             self.assertLess(time.monotonic(), deadline)
 
+    def test_sdk_recording_suffix(self):
+        # 直接调用已安装的 SDK，避免模拟对象掩盖格式不兼容。
+        device = c.rs.software_device()
+        sensor = device.add_sensor("Depth")
+        stream = c.rs.video_stream()
+        stream.type = c.rs.stream.depth
+        stream.uid, stream.width, stream.height = 1, 64, 48
+        stream.bpp, stream.fps, stream.fmt = 2, 30, c.rs.format.z16
+        sensor.add_video_stream(stream)
+        sensor.add_read_only_option(c.rs.option.depth_units, .001)
+        path = self.out / ("probe" + c.RECORD_SUFFIX)
+        recorder = c.rs.recorder(str(path), device)
+        del recorder
+        self.assertTrue(path.stat().st_size)
+
     def test_buttons(self):
         self.write("old.bag")
         (self.out / "empty.bag").touch()
@@ -68,6 +83,7 @@ class CaptureTest(unittest.TestCase):
                     self.assertEqual(a.saved, 0)
             self.assertIn("已保存第 1 段", a.history.get("1.0", "end"))
             self.assertIn("2 个", a.stats["text"])
+            self.assertEqual(len(list(self.out.glob("*.db3"))), 1)
             self.recorder.pause.assert_called_once()
             self.recorder.resume.assert_called_once()
             self.assertFalse(self.color.any())

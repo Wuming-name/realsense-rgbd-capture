@@ -15,6 +15,7 @@ import pyrealsense2 as rs
 
 OUTPUT = Path(__file__).resolve().parent / "image"
 MIN_GIB = 5
+RECORD_SUFFIX = ".db3"  # pyrealsense2 2.59.2 要求使用此扩展名
 IDLE, REC, PAUSE, OFF = "已停止录制", "正在录制", "已暂停录制", "相机未连接"
 
 
@@ -57,7 +58,7 @@ class Camera:
         cfg.enable_stream(rs.stream.color, 1280, 720, rs.format.bgr8, 30)
         cfg.enable_stream(rs.stream.depth, 848, 480, rs.format.z16, 30)
         if record:
-            self.path = OUTPUT / datetime.now().strftime("rgbd_%Y%m%d_%H%M%S_%f.bag")
+            self.path = OUTPUT / (datetime.now().strftime("rgbd_%Y%m%d_%H%M%S_%f") + RECORD_SUFFIX)
             cfg.enable_record_to_file(self.path.name)
         pipe = rs.pipeline()
         profile = pipe.start(cfg)
@@ -83,7 +84,8 @@ class Camera:
                 if not failed and self.pairs and path.stat().st_size > 0:
                     self.events.put(("saved", path.name, self.pairs))
                 else:
-                    self.events.put(("log", f"未确认保存，不计入本次段数。请检查 {path.name}"))
+                    detail = f"请检查 {path.name}" if path.exists() else "未生成录像文件"
+                    self.events.put(("log", f"未计入本次段数。{detail}"))
         finally:
             self.state = OFF
 
@@ -148,10 +150,17 @@ class Camera:
                 self.handle(cmd)
             except Exception as exc:
                 print("采集异常", exc, flush=True)
+                retry = cmd == "record" and self.state == OFF
+                stage = "启动录制失败" if retry else "采集异常"
+                self.events.put(("log", f"{stage}，设备驱动返回：{exc}"))
                 try:
                     self.close(failed=True)
                 except Exception as stop_error:
                     print("关闭异常", stop_error, flush=True)
+                if retry:
+                    self.events.put(("log", "正在自动恢复预览…"))
+                    self.commands.put("connect")
+                    continue
                 self.change(OFF, "采集异常，已停止。请检查相机连接、设备占用和磁盘空间后重试。")
                 if cmd == "quit":
                     break
@@ -244,7 +253,8 @@ class App:
         self.history.configure(state="disabled")
 
     def update_stats(self):
-        total = sum(1 for path in OUTPUT.glob("*.bag") if path.is_file() and path.stat().st_size)
+        total = sum(1 for path in OUTPUT.iterdir() if path.suffix.lower() in (RECORD_SUFFIX, ".bag")
+                    and path.is_file() and path.stat().st_size)
         self.stats.configure(text=f"    本次已保存  {self.saved} 段      目录非空录像文件  {total} 个")
 
     def refresh(self):
