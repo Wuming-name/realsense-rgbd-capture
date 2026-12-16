@@ -1,0 +1,1 @@
+{"version":"0.2.0","configurations":[{"name":"RealSense RGB-D","type":"debugpy","request":"launch","program":"${workspaceFolder}/capture.py","python":"${workspaceFolder}/.venv311/Scripts/python.exe","console":"integratedTerminal"}]}
