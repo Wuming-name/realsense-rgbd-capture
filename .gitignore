@@ -1,0 +1,8 @@
+image/
+*.bag
+*.db3
+.venv*/
+.cache/
+__pycache__/
+*.pyc
+.env
