@@ -61,6 +61,7 @@ class CaptureTest(unittest.TestCase):
         self.assertTrue(path.stat().st_size)
 
     def test_buttons(self):
+        exporter = self.enterContext(patch.object(c, "export"))
         self.write("old.bag")
         (self.out / "empty.bag").touch()
         self.root = c.tk.Tk()
@@ -83,7 +84,9 @@ class CaptureTest(unittest.TestCase):
                     self.assertEqual(a.saved, 0)
             self.assertIn("已保存第 1 段", a.history.get("1.0", "end"))
             self.assertIn("2 个", a.stats["text"])
-            self.assertEqual(len(list(self.out.glob("*.db3"))), 1)
+            self.assertEqual(len(list(self.out.glob("rgbd_*/recording.db3"))), 1)
+            self.wait(lambda: not a.pending)
+            exporter.assert_called_once_with(next(self.out.glob("rgbd_*/recording.db3")), unittest.mock.ANY)
             self.recorder.pause.assert_called_once()
             self.recorder.resume.assert_called_once()
             self.assertFalse(self.color.any())

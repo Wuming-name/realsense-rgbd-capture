@@ -3,6 +3,8 @@ import os
 import shutil
 import time
 import tkinter as tk
+from concurrent.futures import ThreadPoolExecutor
+from export_rgbd import export
 from datetime import datetime
 from pathlib import Path
 from queue import Empty, Queue
@@ -58,8 +60,10 @@ class Camera:
         cfg.enable_stream(rs.stream.color, 1280, 720, rs.format.bgr8, 30)
         cfg.enable_stream(rs.stream.depth, 848, 480, rs.format.z16, 30)
         if record:
-            self.path = OUTPUT / (datetime.now().strftime("rgbd_%Y%m%d_%H%M%S_%f") + RECORD_SUFFIX)
-            cfg.enable_record_to_file(self.path.name)
+            folder = OUTPUT / datetime.now().strftime("rgbd_%Y%m%d_%H%M%S_%f")
+            folder.mkdir()
+            self.path = folder / ("recording" + RECORD_SUFFIX)
+            cfg.enable_record_to_file(str(self.path.relative_to(OUTPUT)))
         pipe = rs.pipeline()
         profile = pipe.start(cfg)
         self.pipe = pipe
@@ -70,7 +74,7 @@ class Camera:
         self.elapsed = self.pairs = self.count = self.fps = 0
         self.free = free_space()
         self.change(REC if record else IDLE,
-                    f"开始录制  {self.path.name}" if record else "相机已连接，实时预览中。")
+                    f"开始录制  {self.path.parent.name}" if record else "相机已连接，实时预览中。")
 
     def close(self, failed=False):
         path, self.path = self.path, None
@@ -82,9 +86,9 @@ class Camera:
             del pipe
             if path:
                 if not failed and self.pairs and path.stat().st_size > 0:
-                    self.events.put(("saved", path.name, self.pairs))
+                    self.events.put(("saved", path, self.pairs))
                 else:
-                    detail = f"请检查 {path.name}" if path.exists() else "未生成录像文件"
+                    detail = f"请检查 {path}" if path.exists() else "未生成录像文件"
                     self.events.put(("log", f"未计入本次段数。{detail}"))
         finally:
             self.state = OFF
@@ -179,6 +183,9 @@ class App:
         root.resizable(False, True)
         self.camera = Camera()
         self.saved = 0
+        self.exports = ThreadPoolExecutor(max_workers=1)
+        self.pending = 0
+        self.stopped = False
         self.closing = False
         self.state = "正在连接相机"
         self.busy = True
@@ -253,7 +260,8 @@ class App:
         self.history.configure(state="disabled")
 
     def update_stats(self):
-        total = sum(1 for path in OUTPUT.iterdir() if path.suffix.lower() in (RECORD_SUFFIX, ".bag")
+        total = sum(1 for pattern in ("*", "rgbd_*/recording.db3") for path in OUTPUT.glob(pattern)
+                    if path.suffix.lower() in (RECORD_SUFFIX, ".bag")
                     and path.is_file() and path.stat().st_size)
         self.stats.configure(text=f"    本次已保存  {self.saved} 段      目录非空录像文件  {total} 个")
 
@@ -289,16 +297,31 @@ class App:
         self.refresh()
         self.camera.commands.put(cmd)
 
+    def export_clip(self, path):
+        events = self.camera.events
+        try:
+            export(path, lambda text: events.put(("log", text)))
+        except Exception as exc:
+            events.put(("log", f"导出未完成，原录像保留在 {path}。原因：{exc}"))
+        finally:
+            events.put(("finished",))
+
     def poll(self):
         while not self.camera.events.empty():
             event = self.camera.events.get()
             if event[0] == "exit":
-                self.root.destroy()
-                return
-            if event[0] == "saved":
+                self.stopped = True
+                if self.pending:
+                    self.status.configure(text="正在等待图像导出…")
+            elif event[0] == "finished":
+                self.pending -= 1
+            elif event[0] == "saved":
                 self.saved += 1
                 self.update_stats()
                 self.log(f"已保存第 {self.saved} 段  {event[1]}  ·  收到 {event[2]} 对画面")
+                self.pending += 1
+                self.log(f"已加入图像导出队列，待完成 {self.pending} 段。")
+                self.exports.submit(self.export_clip, event[1])
             elif event[0] == "state":
                 self.state = event[1]
                 self.busy = self.closing
@@ -309,6 +332,10 @@ class App:
                 self.refresh()
             else:
                 self.log(event[1])
+        if self.stopped and not self.pending:
+            self.exports.shutdown(wait=False)
+            self.root.destroy()
+            return
         if not self.camera.images.empty():
             pictures, z, fps, duration, free, pairs = self.camera.images.get()
             if self.state != OFF:
