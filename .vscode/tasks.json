@@ -1,0 +1,1 @@
+{"version":"2.0.0","tasks":[{"label":"RealSense RGB-D","type":"process","command":"${workspaceFolder}/.venv311/Scripts/python.exe","args":["${workspaceFolder}/capture.py"],"group":{"kind":"build","isDefault":true},"problemMatcher":[]}]}
