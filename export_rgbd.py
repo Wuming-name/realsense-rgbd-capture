@@ -3,7 +3,8 @@ import csv
 import json
 import os
 import shutil
-import sys
+import argparse
+import math
 from pathlib import Path
 
 import cv2
@@ -17,13 +18,46 @@ def intrinsics(frame):
                 distortion=str(p.model), coeffs=list(p.coeffs))
 
 
-def export(path, report=print):
+DEFAULT_INTERVAL = 0.5
+
+
+def validate_interval(value):
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        raise ValueError("抽帧间隔请输入数字，例如 0.5") from None
+    if not math.isfinite(value) or not 1 / 30 <= value <= 86400:
+        raise ValueError("抽帧间隔应在 1/30 秒至 86400 秒之间")
+    return value
+
+
+class Sampler:
+    """按彩色时间戳取样，固定时间网格避免逐帧累积误差。"""
+    def __init__(self, interval):
+        self.step = validate_interval(interval) * 1000
+        self.target = None
+        self.last = None
+
+    def accept(self, timestamp):
+        if self.last is None or timestamp < self.last or timestamp - self.last > 250:
+            # 每个连续片段尽量避开启动时最暗的几帧。
+            self.target = timestamp + min(250, self.step / 2)
+        self.last = timestamp
+        if timestamp + 500 / 30 < self.target:
+            return False
+        self.target += (1 + math.floor((timestamp + 500 / 30 - self.target) / self.step)) * self.step
+        return True
+
+
+def export(path, report=print, interval=DEFAULT_INTERVAL, *, separate=False):
+    interval = validate_interval(interval)
+    sampler = Sampler(interval)
     path = Path(path).resolve()
     base = path.parent if path.name == "recording.db3" else path.with_suffix("")
-    folder = base / "frames"
+    folder = base / (f"samples_{interval*1000:g}ms" if separate else "frames")
     if folder.exists():
         raise FileExistsError(f"已有导出结果，未覆盖 {folder}")
-    tmp = base / "frames.partial"
+    tmp = folder.with_suffix(folder.suffix + ".partial")
     tmp.mkdir(parents=True)
     for name in ("color", "depth_raw", "depth_aligned"):
         (tmp / name).mkdir()
@@ -57,11 +91,13 @@ def export(path, report=print):
                 if delta > 500 / 30 or c.timestamp == prev_c or d.timestamp == prev_d:
                     continue
                 prev_c, prev_d = c.timestamp, d.timestamp
+                if not sampler.accept(c.timestamp):
+                    continue
                 if count % 30 == 0 and shutil.disk_usage(tmp).free < 5 * 2**30:
                     raise OSError("磁盘剩余不足 5 吉字节，停止导出")
                 if not count:
                     ext = d.profile.get_extrinsics_to(c.profile)
-                    meta = dict(depth_unit_m=d.get_units(), color=intrinsics(c), depth=intrinsics(d),
+                    meta = dict(interval_seconds=interval, depth_unit_m=d.get_units(), color=intrinsics(c), depth=intrinsics(d),
                                 depth_to_color_rotation_column_major=list(ext.rotation),
                                 depth_to_color_translation_m=list(ext.translation),
                                 timestamp_domain=str(c.get_frame_timestamp_domain()))
@@ -88,6 +124,10 @@ def export(path, report=print):
 
 
 if __name__ == "__main__":
-    source = Path(sys.argv[1]).resolve(strict=True)
+    parser = argparse.ArgumentParser(description="按秒间隔导出配对图像")
+    parser.add_argument("source", type=Path)
+    parser.add_argument("--interval", type=validate_interval, default=DEFAULT_INTERVAL)
+    args = parser.parse_args()
+    source = args.source.resolve(strict=True)
     os.chdir(source.parent)
-    export(source)
+    export(source, interval=args.interval, separate=True)

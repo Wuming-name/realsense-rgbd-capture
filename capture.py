@@ -4,7 +4,7 @@ import shutil
 import time
 import tkinter as tk
 from concurrent.futures import ThreadPoolExecutor
-from export_rgbd import export
+from export_rgbd import DEFAULT_INTERVAL, export, validate_interval
 from datetime import datetime
 from pathlib import Path
 from queue import Empty, Queue
@@ -34,7 +34,9 @@ def preview(color, depth, scale):
     heat[depth == 0] = 0
     rgb, heat = [cv2.resize(im, (544, 306)) for im in (color, heat)]
     cv2.drawMarker(heat, (272, 153), (255, 255, 255), cv2.MARKER_CROSS, 18, 1)
-    return [cv2.imencode(".ppm", im)[1].tobytes() for im in (rgb, heat)], z
+    white = cv2.inRange(rgb, (250, 250, 250), (255, 255, 255))
+    return ([cv2.imencode(".ppm", im)[1].tobytes() for im in (rgb, heat)],
+            z, cv2.countNonZero(white) * 100 / white.size)
 
 
 class Camera:
@@ -133,10 +135,10 @@ class Camera:
                 self.events.put(("log", "磁盘空间不足，正在自动结束录像。"))
                 self.commands.put("stop")
         if not self.images.full():
-            pictures, z = preview(np.asanyarray(color.get_data()),
+            pictures, z, white = preview(np.asanyarray(color.get_data()),
                                   np.asanyarray(depth.get_data()), self.scale)
             duration = self.elapsed + (now - self.started if self.state == REC else 0)
-            self.images.put((pictures, z, self.fps, duration, self.free, self.pairs))
+            self.images.put((pictures, z, self.fps, duration, self.free, self.pairs, white))
 
     def run(self):
         self.commands.put("connect")
@@ -216,6 +218,17 @@ class App:
             self.views.append(canvas)
         self.clear()
         self.metrics = label(bar(), "等待相机画面…", 11, MUTED)
+        options = bar()
+        label(options, "抽帧间隔（秒）")
+        self.clip_interval = DEFAULT_INTERVAL
+        self.interval = tk.StringVar(root, value=str(DEFAULT_INTERVAL))
+        self.entry = tk.Entry(options, textvariable=self.interval, width=8,
+                              font=(FONT, 11), justify="center")
+        self.entry.pack(side="left", padx=4)
+        self.rate = label(options, "", 10, MUTED)
+        self.interval.trace_add("write", self.show_rate)
+        self.show_rate()
+        self.highlight = label(options, "", 10)
         controls = bar()
         self.buttons = {}
         for cmd, text, color in [
@@ -265,7 +278,15 @@ class App:
                     and path.is_file() and path.stat().st_size)
         self.stats.configure(text=f"    本次已保存  {self.saved} 段      目录非空录像文件  {total} 个")
 
+    def show_rate(self, *_):
+        try:
+            seconds = validate_interval(self.interval.get())
+            self.rate.configure(text=f"约 {1/seconds:.3g} 组/秒  ·  完整录像保留", fg=MUTED)
+        except ValueError:
+            self.rate.configure(text="请输入有效间隔，例如 0.5", fg="#ffad75")
+
     def refresh(self):
+        self.entry.configure(state="disabled" if self.busy or self.state in (REC, PAUSE) else "normal")
         allowed = {IDLE: {"record"}, REC: {"pause", "stop"}, PAUSE: {"record", "stop"},
                    OFF: {"connect"}}.get(self.state, set())
         self.buttons["record"].configure(text="继续录制" if self.state == PAUSE else "开始录制")
@@ -280,6 +301,13 @@ class App:
     def request(self, cmd):
         if self.closing or str(self.buttons[cmd]["state"]) == "disabled":
             return
+        if cmd == "record" and self.state == IDLE:
+            try:
+                self.clip_interval = validate_interval(self.interval.get())
+            except ValueError as exc:
+                self.log(str(exc))
+                return
+            self.log(f"本段每 {self.clip_interval:g} 秒导出一组彩色图和深度图。")
         if cmd == "folder":
             try:
                 os.startfile(str(OUTPUT))
@@ -297,10 +325,10 @@ class App:
         self.refresh()
         self.camera.commands.put(cmd)
 
-    def export_clip(self, path):
+    def export_clip(self, path, interval):
         events = self.camera.events
         try:
-            export(path, lambda text: events.put(("log", text)))
+            export(path, lambda text: events.put(("log", text)), interval=interval)
         except Exception as exc:
             events.put(("log", f"导出未完成，原录像保留在 {path}。原因：{exc}"))
         finally:
@@ -321,12 +349,13 @@ class App:
                 self.log(f"已保存第 {self.saved} 段  {event[1]}  ·  收到 {event[2]} 对画面")
                 self.pending += 1
                 self.log(f"已加入图像导出队列，待完成 {self.pending} 段。")
-                self.exports.submit(self.export_clip, event[1])
+                self.exports.submit(self.export_clip, event[1], self.clip_interval)
             elif event[0] == "state":
                 self.state = event[1]
                 self.busy = self.closing
                 self.log(f"{self.state}  ·  {event[2]}")
                 if self.state == OFF:
+                    self.highlight.configure(text="")
                     self.clear()
                     self.metrics.configure(text="无实时数据，可点击“重新连接”。")
                 self.refresh()
@@ -337,8 +366,11 @@ class App:
             self.root.destroy()
             return
         if not self.camera.images.empty():
-            pictures, z, fps, duration, free, pairs = self.camera.images.get()
+            pictures, z, fps, duration, free, pairs, white = self.camera.images.get()
             if self.state != OFF:
+                self.highlight.configure(text=f"预览近纯白占比 {white:.2f}%" +
+                                         ("  ·  请检查白色物体是否过曝" if white >= .3 else ""),
+                                         fg="#ffad75" if white >= .3 else MUTED)
                 for view, data in zip(self.views, pictures):
                     view.picture = tk.PhotoImage(data=data, format="PPM")
                     view.delete("all")

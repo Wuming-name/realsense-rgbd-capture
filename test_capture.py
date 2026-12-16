@@ -7,6 +7,7 @@ from unittest.mock import MagicMock, patch
 import numpy as np
 
 import capture as c
+from export_rgbd import Sampler
 
 
 class CaptureTest(unittest.TestCase):
@@ -60,6 +61,14 @@ class CaptureTest(unittest.TestCase):
         del recorder
         self.assertTrue(path.stat().st_size)
 
+    def test_sampling(self):
+        for interval, expected in ((.5, 20), (1, 10), (.25, 40), (2, 5)):
+            sampler = Sampler(interval)
+            self.assertEqual(sum(sampler.accept(i * 1000 / 30) for i in range(300)), expected)
+        for value in ("", "abc", -2, 0, float("nan"), float("inf")):
+            with self.assertRaises(ValueError):
+                Sampler(value)
+
     def test_buttons(self):
         exporter = self.enterContext(patch.object(c, "export"))
         self.write("old.bag")
@@ -72,6 +81,12 @@ class CaptureTest(unittest.TestCase):
             self.assertIn("0.650 米", a.metrics["text"])
             self.assertIn("1 个", a.stats["text"])
             self.assertEqual(str(a.buttons["pause"]["state"]), "disabled")
+            self.assertEqual(a.interval.get(), "0.5")
+            a.interval.set("0")
+            a.buttons["record"].invoke()
+            self.assertFalse(a.busy)
+            self.assertEqual(a.state, c.IDLE)
+            a.interval.set("1.25")
             for key, state in [("record", c.REC), ("pause", c.PAUSE),
                                ("record", c.REC), ("stop", c.IDLE)]:
                 a.buttons[key].invoke()
@@ -82,11 +97,12 @@ class CaptureTest(unittest.TestCase):
                 if state == c.PAUSE:
                     self.assertEqual(a.buttons["record"]["text"], "继续录制")
                     self.assertEqual(a.saved, 0)
+                    self.assertEqual(str(a.entry["state"]), "disabled")
             self.assertIn("已保存第 1 段", a.history.get("1.0", "end"))
             self.assertIn("2 个", a.stats["text"])
             self.assertEqual(len(list(self.out.glob("rgbd_*/recording.db3"))), 1)
             self.wait(lambda: not a.pending)
-            exporter.assert_called_once_with(next(self.out.glob("rgbd_*/recording.db3")), unittest.mock.ANY)
+            exporter.assert_called_once_with(next(self.out.glob("rgbd_*/recording.db3")), unittest.mock.ANY, interval=1.25)
             self.recorder.pause.assert_called_once()
             self.recorder.resume.assert_called_once()
             self.assertFalse(self.color.any())
