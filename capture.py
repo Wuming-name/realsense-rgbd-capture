@@ -1,124 +1,321 @@
-"""Intel RealSense RGB-D recorder. Run from VS Code with Ctrl+Shift+B."""
+"""RealSense 彩色与深度录像采集。"""
 import os
 import shutil
 import time
+import tkinter as tk
 from datetime import datetime
 from pathlib import Path
+from queue import Empty, Queue
+from threading import Thread
+from tkinter.scrolledtext import ScrolledText
 
 import cv2
 import numpy as np
 import pyrealsense2 as rs
 
-ROOT = Path(__file__).resolve().parent
-OUTPUT = ROOT / "image"
-WINDOW = "RealSense RGB-D"
+OUTPUT = Path(__file__).resolve().parent / "image"
 MIN_GIB = 5
+IDLE, REC, PAUSE, OFF = "已停止录制", "正在录制", "已暂停录制", "相机未连接"
 
 
-def preview(color, depth, scale, status, fps, seconds, free):
-    # Only the display copies are resized and annotated.
+def free_space():
+    return shutil.disk_usage(OUTPUT).free / 2**30
+
+
+def preview(color, depth, scale):
+    """仅对预览副本缩放、着色。"""
     h, w = depth.shape
     z = depth[h // 2, w // 2] * scale
-    distance = f"{z:.3f} m" if z else "N/A"
     heat = cv2.applyColorMap(cv2.convertScaleAbs(depth, alpha=255 * scale / 2),
                              cv2.COLORMAP_TURBO)
     heat[depth == 0] = 0
-    panes = []
-    for frame in (color, heat):
-        height = round(576 * frame.shape[0] / frame.shape[1])
-        panes.append(cv2.resize(frame, (576, height)))
-    height = max(p.shape[0] for p in panes)
-    screen = np.full((height + 92, 1152, 3), (30, 24, 20), np.uint8)
-    for x, pane in zip((0, 576), panes):
-        screen[44:44 + len(pane), x:x + 576] = pane
-    cv2.drawMarker(screen, (864, 44 + len(panes[1]) // 2), (255, 255, 255),
-                   cv2.MARKER_CROSS, 18, 1)
-    def label(text, x, y, ink=(240, 240, 240)):
-        cv2.putText(screen, text, (x, y), cv2.FONT_HERSHEY_SIMPLEX,
-                    0.57, ink, 1, cv2.LINE_AA)
-    label(status, 14, 28, (70, 80, 255) if status == "REC" else (110, 230, 240))
-    label(f"{seconds:.1f}s   RGB {color.shape[1]}x{len(color)}   {fps:.1f} FPS", 140, 28)
-    label(f"Depth {w}x{h}   Center Z {distance}   Free {free:.1f} GiB", 590, 28)
-    label("R  Record / Resume       P  Pause       S  Finish clip       Q  Quit", 16, height + 74)
-    return screen
+    rgb, heat = [cv2.resize(im, (544, 306)) for im in (color, heat)]
+    cv2.drawMarker(heat, (272, 153), (255, 255, 255), cv2.MARKER_CROSS, 18, 1)
+    return [cv2.imencode(".ppm", im)[1].tobytes() for im in (rgb, heat)], z
 
 
-def stream(filename=None):
-    pipe = rs.pipeline()
-    cfg = rs.config()
-    cfg.enable_stream(rs.stream.color, 1280, 720, rs.format.bgr8, 30)
-    cfg.enable_stream(rs.stream.depth, 848, 480, rs.format.z16, 30)
-    if filename:
-        cfg.enable_record_to_file(filename)
-    profile = pipe.start(cfg)
-    try:
+class Camera:
+    """所有设备调用在同一个工作线程执行，界面线程只处理事件。"""
+    def __init__(self):
+        self.commands = Queue()
+        self.events = Queue()
+        self.images = Queue(maxsize=1)
+        self.pipe = self.recorder = self.path = None
+        self.state = OFF
+        self.elapsed = self.pairs = 0
+
+    def change(self, state, message):
+        self.state = state
+        self.events.put(("state", state, message))
+
+    def start(self, record=False):
+        if record and free_space() < MIN_GIB:
+            self.change(IDLE, "剩余空间不足 5 吉字节，无法开始录制。")
+            return
+        self.close()
+        cfg = rs.config()
+        cfg.enable_stream(rs.stream.color, 1280, 720, rs.format.bgr8, 30)
+        cfg.enable_stream(rs.stream.depth, 848, 480, rs.format.z16, 30)
+        if record:
+            self.path = OUTPUT / datetime.now().strftime("rgbd_%Y%m%d_%H%M%S_%f.bag")
+            cfg.enable_record_to_file(self.path.name)
+        pipe = rs.pipeline()
+        profile = pipe.start(cfg)
+        self.pipe = pipe
         device = profile.get_device()
-        print(device.get_info(rs.camera_info.name), filename or "Preview", flush=True)
-        scale = device.first_depth_sensor().get_depth_scale()
-        recorder = device.as_recorder() if filename else None
-        state = "REC" if filename else "PREVIEW"
-        tick = started = time.monotonic()
-        elapsed = fps = count = 0
-        free = shutil.disk_usage(OUTPUT).free / 2**30
+        self.scale = device.first_depth_sensor().get_depth_scale()
+        self.recorder = device.as_recorder() if record else None
+        self.started = self.tick = self.last = time.monotonic()
+        self.elapsed = self.pairs = self.count = self.fps = 0
+        self.free = free_space()
+        self.change(REC if record else IDLE,
+                    f"开始录制  {self.path.name}" if record else "相机已连接，实时预览中。")
+
+    def close(self, failed=False):
+        path, self.path = self.path, None
+        pipe, self.pipe = self.pipe, None
+        self.recorder = None
+        try:
+            if pipe is not None:
+                pipe.stop()
+            del pipe
+            if path:
+                if not failed and self.pairs and path.stat().st_size > 0:
+                    self.events.put(("saved", path.name, self.pairs))
+                else:
+                    self.events.put(("log", f"未确认保存，不计入本次段数。请检查 {path.name}"))
+        finally:
+            self.state = OFF
+
+    def handle(self, cmd):
+        if cmd == "connect" and self.state == OFF:
+            self.start()
+        elif cmd == "record" and self.state == IDLE:
+            self.start(True)
+        elif cmd == "record" and self.state == PAUSE:
+            self.recorder.resume()
+            self.started = time.monotonic()
+            self.change(REC, "继续录制当前录像。")
+        elif cmd == "pause" and self.state == REC:
+            self.recorder.pause()
+            self.elapsed += time.monotonic() - self.started
+            self.change(PAUSE, "已暂停写入，实时预览继续。")
+        elif cmd == "stop" and self.state in (REC, PAUSE):
+            self.start()
+        else:
+            self.change(self.state, "当前状态已更新。")
+
+    def frame(self):
+        ok, frames = self.pipe.try_wait_for_frames(100)
+        now = time.monotonic()
+        if now - self.last > 5:
+            raise TimeoutError("相机连续五秒未返回完整画面。")
+        if not ok:
+            return
+        color, depth = frames.get_color_frame(), frames.get_depth_frame()
+        if not color or not depth:
+            return
+        self.last = now
+        self.count += 1
+        if self.state == REC:
+            self.pairs += 1
+        if now - self.tick >= .5:
+            self.fps = self.count / (now - self.tick)
+            self.tick, self.count = now, 0
+            self.free = free_space()
+            if self.path and self.free < MIN_GIB:
+                self.events.put(("log", "磁盘空间不足，正在自动结束录像。"))
+                self.commands.put("stop")
+        if not self.images.full():
+            pictures, z = preview(np.asanyarray(color.get_data()),
+                                  np.asanyarray(depth.get_data()), self.scale)
+            duration = self.elapsed + (now - self.started if self.state == REC else 0)
+            self.images.put((pictures, z, self.fps, duration, self.free, self.pairs))
+
+    def run(self):
+        self.commands.put("connect")
         while True:
-            frames = pipe.wait_for_frames(5000)
-            rgb, depth = frames.get_color_frame(), frames.get_depth_frame()
-            if not rgb or not depth:
-                continue
-            now = time.monotonic()
-            count += 1
-            if now - tick >= 0.5:
-                fps = count / (now - tick)
-                tick, count = now, 0
-                free = shutil.disk_usage(OUTPUT).free / 2**30
-            if free < MIN_GIB:
-                if filename:
-                    print("Low disk space. Closing clip.")
-                    return "preview"
-                state = "LOW DISK"
-            elif not filename:
-                state = "PREVIEW"
-            duration = elapsed + (now - started if state == "REC" else 0)
-            screen = preview(np.asanyarray(rgb.get_data()), np.asanyarray(depth.get_data()),
-                             scale, state, fps, duration, free)
-            cv2.imshow(WINDOW, screen)
-            key = cv2.waitKey(1) & 255
-            if key in (27, 81, 113) or cv2.getWindowProperty(WINDOW, cv2.WND_PROP_VISIBLE) < 1:
-                return "quit"
-            if key in (82, 114):
-                if state == "PREVIEW":
-                    return "record"
-                if state == "PAUSED":
-                    recorder.resume()
-                    started = time.monotonic()
-                    state = "REC"
-            if key in (80, 112) and state == "REC":
-                recorder.pause()
-                elapsed += time.monotonic() - started
-                state = "PAUSED"
-            if key in (83, 115) and filename:
-                return "preview"
-    finally:
-        pipe.stop()
+            cmd = None
+            try:
+                try:
+                    cmd = self.commands.get(block=self.pipe is None)
+                except Empty:
+                    self.frame()
+                    continue
+                if cmd == "quit":
+                    self.close()
+                    break
+                self.handle(cmd)
+            except Exception as exc:
+                print("采集异常", exc, flush=True)
+                try:
+                    self.close(failed=True)
+                except Exception as stop_error:
+                    print("关闭异常", stop_error, flush=True)
+                self.change(OFF, "采集异常，已停止。请检查相机连接、设备占用和磁盘空间后重试。")
+                if cmd == "quit":
+                    break
+        self.events.put(("exit",))
 
 
-def main():
-    OUTPUT.mkdir(exist_ok=True)
-    # Pass only ASCII relative paths to the SDK on Windows.
-    os.chdir(OUTPUT)
-    action = "preview"
-    try:
-        while action != "quit":
-            name = datetime.now().strftime("rgbd_%Y%m%d_%H%M%S_%f.bag") if action == "record" else None
-            action = stream(name)
-            if name:
-                print("Closed", OUTPUT / name, Path(name).stat().st_size, "bytes")
-    finally:
-        cv2.destroyAllWindows()
+BG, CARD, TEXT, MUTED = "#101924", "#1b2939", "#eff5fc", "#afc1d5"
+FONT = "Microsoft YaHei UI"
+
+
+class App:
+    def __init__(self, root):
+        self.root = root
+        root.title("英特尔深度相机 · 图像采集")
+        root.configure(bg=BG, padx=16, pady=12)
+        root.resizable(False, True)
+        self.camera = Camera()
+        self.saved = 0
+        self.closing = False
+        self.state = "正在连接相机"
+        self.busy = True
+
+        def bar():
+            box = tk.Frame(root, bg=BG)
+            box.pack(fill="x", pady=4)
+            return box
+
+        def label(parent, text, size=11, fg=TEXT, **kwargs):
+            item = tk.Label(parent, text=text, bg=BG, fg=fg, font=(FONT, size), **kwargs)
+            item.pack(side="left", padx=5)
+            return item
+
+        top = bar()
+        label(top, "彩色与深度采集", 17)
+        self.status = label(top, self.state, 13, "#57dfbd")
+        self.stats = label(top, "", 12)
+        row = bar()
+        self.views = []
+        for title in ("彩色画面    1280 × 720", "深度画面    848 × 480"):
+            pane = tk.Frame(row, bg=CARD)
+            pane.pack(side="left", padx=4)
+            tk.Label(pane, text=title, fg=MUTED, bg=CARD, font=(FONT, 10),
+                     anchor="w", padx=10, pady=5).pack(fill="x")
+            canvas = tk.Canvas(pane, width=544, height=306, bg="#0a111a", highlightthickness=0)
+            canvas.pack()
+            self.views.append(canvas)
+        self.clear()
+        self.metrics = label(bar(), "等待相机画面…", 11, MUTED)
+        controls = bar()
+        self.buttons = {}
+        for cmd, text, color in [
+            ("record", "开始录制", "#087560"), ("pause", "暂停录制", "#945809"),
+            ("stop", "停止并保存", "#b13847"), ("connect", "重新连接", "#285c94"),
+            ("folder", "打开保存目录", "#31465e"), ("quit", "退出", "#31465e")]:
+            button = tk.Button(controls, text=text, width=12, pady=7, bg=color, fg="white",
+                               font=(FONT, 11, "bold"), relief="flat", overrelief="raised",
+                               activebackground="#407cc0", activeforeground="white",
+                               disabledforeground="#8496ac", cursor="hand2",
+                               command=lambda c=cmd: self.request(c))
+            button.base = color
+            button.pack(side="left", expand=True, fill="x", padx=4)
+            self.buttons[cmd] = button
+        label(bar(), "采集日志", 12)
+        self.history = ScrolledText(root, height=5, width=80, bg=CARD, fg=TEXT,
+                                    font=(FONT, 10), relief="flat", padx=10, pady=5, state="disabled")
+        self.history.pack(fill="both", expand=True, padx=4)
+        self.log(f"保存目录  {OUTPUT}")
+        self.update_stats()
+        self.refresh()
+        root.protocol("WM_DELETE_WINDOW", lambda: self.request("quit"))
+        root.bind("<KeyPress>", self.key)
+        Thread(target=self.camera.run, daemon=True).start()
+        root.after(20, self.poll)
+
+    def clear(self):
+        for view in self.views:
+            view.delete("all")
+            view.create_text(272, 153, text="暂无画面", fill=MUTED, font=(FONT, 13))
+
+    def key(self, event):
+        cmd = {"r": "record", "p": "pause", "s": "stop", "q": "quit",
+               "escape": "quit"}.get(event.keysym.lower())
+        if cmd:
+            self.buttons[cmd].invoke()
+
+    def log(self, text):
+        self.history.configure(state="normal")
+        self.history.insert("end", f"{datetime.now():%H:%M:%S}    {text}\n")
+        self.history.see("end")
+        self.history.configure(state="disabled")
+
+    def update_stats(self):
+        total = sum(1 for path in OUTPUT.glob("*.bag") if path.is_file() and path.stat().st_size)
+        self.stats.configure(text=f"    本次已保存  {self.saved} 段      目录非空录像文件  {total} 个")
+
+    def refresh(self):
+        allowed = {IDLE: {"record"}, REC: {"pause", "stop"}, PAUSE: {"record", "stop"},
+                   OFF: {"connect"}}.get(self.state, set())
+        self.buttons["record"].configure(text="继续录制" if self.state == PAUSE else "开始录制")
+        for cmd, b in self.buttons.items():
+            enabled = not self.closing and (cmd in ("quit", "folder") or
+                                             (not self.busy and cmd in allowed))
+            b.configure(state="normal" if enabled else "disabled", bg=b.base if enabled else CARD)
+        if not self.busy:
+            color = {REC: "#ff737e", PAUSE: "#ffce70", OFF: "#ffad75"}.get(self.state, "#57dfbd")
+            self.status.configure(text="●  " + self.state, fg=color)
+
+    def request(self, cmd):
+        if self.closing or str(self.buttons[cmd]["state"]) == "disabled":
+            return
+        if cmd == "folder":
+            try:
+                os.startfile(str(OUTPUT))
+                self.log(f"已打开保存目录  {OUTPUT}")
+            except OSError:
+                self.log(f"无法打开目录，请手动访问 {OUTPUT}")
+            return
+        self.closing = cmd == "quit"
+        self.busy = True
+        message = {"record": "正在继续录制" if self.state == PAUSE else "正在启动录制",
+                   "pause": "正在暂停", "stop": "正在停止并保存",
+                   "connect": "正在重新连接", "quit": "正在关闭采集"}[cmd]
+        self.status.configure(text=message + "…", fg="#ffce70")
+        self.log(message + "…")
+        self.refresh()
+        self.camera.commands.put(cmd)
+
+    def poll(self):
+        while not self.camera.events.empty():
+            event = self.camera.events.get()
+            if event[0] == "exit":
+                self.root.destroy()
+                return
+            if event[0] == "saved":
+                self.saved += 1
+                self.update_stats()
+                self.log(f"已保存第 {self.saved} 段  {event[1]}  ·  收到 {event[2]} 对画面")
+            elif event[0] == "state":
+                self.state = event[1]
+                self.busy = self.closing
+                self.log(f"{self.state}  ·  {event[2]}")
+                if self.state == OFF:
+                    self.clear()
+                    self.metrics.configure(text="无实时数据，可点击“重新连接”。")
+                self.refresh()
+            else:
+                self.log(event[1])
+        if not self.camera.images.empty():
+            pictures, z, fps, duration, free, pairs = self.camera.images.get()
+            if self.state != OFF:
+                for view, data in zip(self.views, pictures):
+                    view.picture = tk.PhotoImage(data=data, format="PPM")
+                    view.delete("all")
+                    view.create_image(0, 0, anchor="nw", image=view.picture)
+                dist = f"{z:.3f} 米" if z else "无效"
+                self.metrics.configure(text=f"采集速率  {fps:.1f} 帧/秒      中心深度  {dist}      "
+                                       f"录制时长  {duration:.1f} 秒      当前段接收  {pairs} 对      "
+                                       f"剩余空间  {free:.1f} 吉字节")
+        self.root.after(20, self.poll)
 
 
 if __name__ == "__main__":
-    try:
-        main()
-    except (RuntimeError, OSError, cv2.error) as error:
-        raise SystemExit(f"采集失败，请检查 USB 3 连接、相机占用及磁盘空间。\n{error}")
+    OUTPUT.mkdir(exist_ok=True)
+    os.chdir(OUTPUT)
+    window = tk.Tk()
+    App(window)
+    window.mainloop()

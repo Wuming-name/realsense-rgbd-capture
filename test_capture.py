@@ -1,38 +1,103 @@
-from unittest.mock import MagicMock, patch
+import tempfile
+import time
 import unittest
+from pathlib import Path
+from unittest.mock import MagicMock, patch
 
 import numpy as np
-import capture
+
+import capture as c
 
 
 class CaptureTest(unittest.TestCase):
-    def test_controls(self):
-        color = np.zeros((720, 1280, 3), np.uint8)
-        depth = np.full((480, 848), 650, np.uint16)
-        pipe = MagicMock()
-        dev = pipe.start.return_value.get_device.return_value
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.out = Path(folder.name)
+        self.enterContext(patch.object(c, "OUTPUT", self.out))
+        self.space = self.enterContext(patch.object(c, "free_space", return_value=50))
+        self.pipe = MagicMock()
+        self.enterContext(patch.object(c.rs, "pipeline", return_value=self.pipe))
+        self.cfg = self.enterContext(patch.object(c.rs, "config"))
+        self.cfg.return_value.enable_record_to_file.side_effect = self.write
+        dev = self.pipe.start.return_value.get_device.return_value
         dev.first_depth_sensor.return_value.get_depth_scale.return_value = .001
-        frames = pipe.wait_for_frames.return_value
-        frames.get_color_frame.return_value.get_data.return_value = color
-        frames.get_depth_frame.return_value.get_data.return_value = depth
-        with (
-            patch.object(capture.rs, "pipeline", return_value=pipe),
-            patch.object(capture.cv2, "imshow"),
-            patch.object(capture.cv2, "getWindowProperty", return_value=1),
-            patch.object(capture.cv2, "waitKey", side_effect=map(ord, "rpprsq")),
-            patch.object(capture.shutil, "disk_usage") as usage,
-        ):
-            usage.return_value.free = 50 * 2**30
-            self.assertEqual(capture.stream(), "record")
-            self.assertEqual(capture.stream("example.bag"), "preview")
-            self.assertEqual(capture.stream(), "quit")
-        dev.as_recorder.return_value.pause.assert_called_once()
-        dev.as_recorder.return_value.resume.assert_called_once()
-        self.assertEqual(pipe.stop.call_count, 3)
-        self.assertTrue((depth == 650).all())
-        self.assertFalse(color.any())
+        self.recorder = dev.as_recorder.return_value
+        frames = MagicMock()
+        self.color = np.zeros((720, 1280, 3), np.uint8)
+        self.depth = np.full((480, 848), 650, np.uint16)
+        frames.get_color_frame.return_value.get_data.return_value = self.color
+        frames.get_depth_frame.return_value.get_data.return_value = self.depth
+
+        def read(timeout):
+            time.sleep(.02)
+            return True, frames
+
+        self.pipe.try_wait_for_frames.side_effect = read
+
+    def write(self, name):
+        (self.out / name).write_bytes(b"test")
+
+    def wait(self, condition):
+        deadline = time.monotonic() + 5
+        while not condition():
+            self.root.update()
+            time.sleep(.01)
+            self.assertLess(time.monotonic(), deadline)
+
+    def test_buttons(self):
+        self.write("old.bag")
+        (self.out / "empty.bag").touch()
+        self.root = c.tk.Tk()
+        self.root.withdraw()
+        a = c.App(self.root)
+        try:
+            self.wait(lambda: a.state == c.IDLE and hasattr(a.views[0], "picture"))
+            self.assertIn("0.650 米", a.metrics["text"])
+            self.assertIn("1 个", a.stats["text"])
+            self.assertEqual(str(a.buttons["pause"]["state"]), "disabled")
+            for key, state in [("record", c.REC), ("pause", c.PAUSE),
+                               ("record", c.REC), ("stop", c.IDLE)]:
+                a.buttons[key].invoke()
+                self.assertTrue(a.busy)
+                self.wait(lambda: not a.busy and a.state == state)
+                if state == c.REC:
+                    self.wait(lambda: a.camera.pairs > 0)
+                if state == c.PAUSE:
+                    self.assertEqual(a.buttons["record"]["text"], "继续录制")
+                    self.assertEqual(a.saved, 0)
+            self.assertIn("已保存第 1 段", a.history.get("1.0", "end"))
+            self.assertIn("2 个", a.stats["text"])
+            self.recorder.pause.assert_called_once()
+            self.recorder.resume.assert_called_once()
+            self.assertFalse(self.color.any())
+            self.assertTrue((self.depth == 650).all())
+        finally:
+            a.buttons["quit"].invoke()
+            self.wait(lambda: a.camera.state == c.OFF)
+            self.root.destroy()
+
+    def test_low_space_and_empty_clip(self):
+        camera = c.Camera()
+        camera.start()
+        self.space.return_value = 1
+        camera.handle("record")
+        self.assertEqual(camera.state, c.IDLE)
+        self.space.return_value = 50
+        camera.handle("record")
+        camera.frame()
+        camera.path.write_bytes(b"")
+        camera.close()
+        self.assertFalse(any(e[0] == "saved" for e in camera.events.queue))
+
+    def test_close_saves_paused_clip(self):
+        camera = c.Camera()
+        camera.start(True)
+        camera.frame()
+        camera.handle("pause")
+        camera.close()
+        self.assertEqual(sum(e[0] == "saved" for e in camera.events.queue), 1)
 
 
 if __name__ == "__main__":
     unittest.main()
-
