@@ -1,5 +1,6 @@
 """从 RealSense 录像导出一对一的彩色、原始深度和对齐深度图。"""
 import csv
+import camera_settings as settings
 import json
 import os
 import shutil
@@ -73,7 +74,11 @@ def export(path, report=print, interval=DEFAULT_INTERVAL, *, separate=False):
         playback = profile.get_device().as_playback()
         playback.set_real_time(False)
         align = rs.align(rs.stream.color)
-        with (tmp / "pairs.csv").open("w", newline="", encoding="utf-8") as file:
+        live = settings.load_live(base)
+        with (tmp / "pairs.csv").open("w", newline="", encoding="utf-8") as file, \
+                (tmp / "exposure.csv").open("w", newline="", encoding="utf-8") as readings:
+            exposure = csv.writer(readings)
+            exposure.writerow(["file"] + settings.HEADER + settings.READBACK)
             writer = csv.writer(file)
             writer.writerow(["file", "color_frame", "depth_frame", "color_ms", "depth_ms", "abs_delta_ms"])
             while True:
@@ -101,6 +106,11 @@ def export(path, report=print, interval=DEFAULT_INTERVAL, *, separate=False):
                                 depth_to_color_rotation_column_major=list(ext.rotation),
                                 depth_to_color_translation_m=list(ext.translation),
                                 timestamp_domain=str(c.get_frame_timestamp_domain()))
+                    config = base / "settings.json"
+                    if config.exists():
+                        meta["capture_settings"] = json.loads(config.read_text(encoding="utf-8"))
+                    for key, frame in (("color", c), ("depth", d)):
+                        meta[key].update(fps=frame.profile.fps(), format=str(frame.profile.format()))
                     (tmp / "camera.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
                 name = f"{count+1:06}.png"
                 aligned = align.process(frames).get_depth_frame()
@@ -111,6 +121,14 @@ def export(path, report=print, interval=DEFAULT_INTERVAL, *, separate=False):
                     data = cv2.imencode(".png", pixels, [cv2.IMWRITE_PNG_COMPRESSION, 1])[1]
                     (tmp / sub / name).write_bytes(data.tobytes())
                 writer.writerow([name, c.frame_number, d.frame_number, c.timestamp, d.timestamp, delta])
+                row = [name, c.timestamp, d.timestamp]
+                sensor_values = []
+                for table, frame in zip(live, (c, d)):
+                    saved = table.get(round(frame.timestamp, 3), [None] * 7)
+                    row.extend(v if v is not None else old
+                               for v, old in zip(settings.metadata(frame), saved[:4]))
+                    sensor_values.extend(saved[4:])
+                exposure.writerow(row + sensor_values)
                 count += 1
                 if count % 100 == 0:
                     report(f"正在导出 {base.name}，已配对 {count} 组")

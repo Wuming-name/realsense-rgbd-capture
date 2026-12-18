@@ -61,6 +61,45 @@ class CaptureTest(unittest.TestCase):
         del recorder
         self.assertTrue(path.stat().st_size)
 
+    def test_exposure_and_settings(self):
+        import json
+        device = self.pipe.start.return_value.get_device.return_value
+        sensor = device.first_color_sensor.return_value
+        opt = c.rs.option
+        values = {opt.enable_auto_exposure: 1, opt.exposure: 140, opt.gain: 18}
+        sensor.supports.side_effect = values.__contains__
+        sensor.get_option.side_effect = values.__getitem__
+        sensor.set_option.side_effect = values.__setitem__
+        sensor.is_option_read_only.return_value = False
+        bounds = sensor.get_option_range.return_value
+        bounds.min, bounds.max, bounds.step = 1, 300, 1
+        camera = c.Camera()
+        camera.start()
+        camera.handle(("exposure", 90))
+        self.assertEqual(values[opt.enable_auto_exposure], 0)
+        camera.handle(("exposure", 301))
+        self.assertEqual(values[opt.exposure], 90)
+        values[opt.enable_auto_exposure] = 1
+        camera.handle("record")
+        folder = camera.path.parent
+        data = json.loads((folder / "settings.json").read_text())
+        self.assertEqual(data["color"]["enable_auto_exposure"], 0)
+        self.assertEqual(data["color"]["exposure"], 90)
+        frames = MagicMock()
+        for frame in (frames.get_color_frame(), frames.get_depth_frame()):
+            frame.timestamp = 123.25
+            frame.supports_frame_metadata.return_value = False
+        frames.get_color_frame().get_data.return_value = self.color
+        frames.get_depth_frame().get_data.return_value = self.depth
+        self.pipe.try_wait_for_frames.side_effect = None
+        self.pipe.try_wait_for_frames.return_value = True, frames
+        camera.frame()
+        camera.handle("stop")
+        self.assertEqual(c.settings.load_live(folder)[0][123.25][4], "90")
+        camera.handle(("exposure", None))
+        self.assertEqual(values[opt.enable_auto_exposure], 1)
+        camera.close()
+
     def test_sampling(self):
         for interval, expected in ((.5, 20), (1, 10), (.25, 40), (2, 5)):
             sampler = Sampler(interval)

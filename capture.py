@@ -1,5 +1,7 @@
 """RealSense 彩色与深度录像采集。"""
 import os
+import csv
+import camera_settings as settings
 import shutil
 import time
 import tkinter as tk
@@ -48,6 +50,27 @@ class Camera:
         self.pipe = self.recorder = self.path = None
         self.state = OFF
         self.elapsed = self.pairs = 0
+        self.sensors = ()
+        self.manual = None
+        self.exposure_selected = False
+        self.interval = DEFAULT_INTERVAL
+        self.trace = None
+
+    def exposure_status(self):
+        sensor = self.sensors[0]
+        self.events.put(("exposure", settings.limits(sensor),
+                         settings.read(sensor, "enable_auto_exposure"),
+                         settings.read(sensor, "exposure")))
+
+    def apply_exposure(self, value):
+        try:
+            self.manual = settings.configure(self.sensors[0], value)
+            self.exposure_selected = True
+            mode = "自动" if self.manual is None else f"手动 {self.manual:g}"
+            self.events.put(("log", "彩色曝光已设置为" + mode))
+        except (RuntimeError, ValueError) as exc:
+            self.events.put(("log", f"调节曝光失败，请检查读数：{exc}"))
+        self.exposure_status()
 
     def change(self, state, message):
         self.state = state
@@ -72,6 +95,25 @@ class Camera:
         device = profile.get_device()
         self.scale = device.first_depth_sensor().get_depth_scale()
         self.recorder = device.as_recorder() if record else None
+        self.sensors = (device.first_color_sensor(), device.first_depth_sensor())
+        if self.exposure_selected:
+            try:
+                settings.configure(self.sensors[0], self.manual)
+            except (RuntimeError, ValueError) as exc:
+                if record:
+                    raise
+                self.exposure_selected = False
+                self.events.put(("log", f"未能恢复曝光，已使用相机当前设置：{exc}"))
+        elif settings.limits(self.sensors[0]) and settings.read(self.sensors[0], "enable_auto_exposure") == 0:
+            self.manual = settings.read(self.sensors[0], "exposure")
+            self.exposure_selected = self.manual is not None
+        self.exposure_status()
+        if record:
+            settings.snapshot(folder, device, self.sensors, self.interval)
+            self.trace = (folder / "exposure.csv").open("w", newline="", encoding="utf-8")
+            self.writer = csv.writer(self.trace)
+            self.writer.writerow(settings.HEADER + settings.READBACK)
+            self.next_read = 0
         self.started = self.tick = self.last = time.monotonic()
         self.elapsed = self.pairs = self.count = self.fps = 0
         self.free = free_space()
@@ -82,6 +124,7 @@ class Camera:
         path, self.path = self.path, None
         pipe, self.pipe = self.pipe, None
         self.recorder = None
+        self.sensors = ()
         try:
             if pipe is not None:
                 pipe.stop()
@@ -94,9 +137,14 @@ class Camera:
                     self.events.put(("log", f"未计入本次段数。{detail}"))
         finally:
             self.state = OFF
+            if self.trace:
+                self.trace.close()
+                self.trace = self.writer = None
 
     def handle(self, cmd):
-        if cmd == "connect" and self.state == OFF:
+        if isinstance(cmd, tuple) and self.state == IDLE:
+            self.apply_exposure(cmd[1])
+        elif cmd == "connect" and self.state == OFF:
             self.start()
         elif cmd == "record" and self.state == IDLE:
             self.start(True)
@@ -127,10 +175,18 @@ class Camera:
         self.count += 1
         if self.state == REC:
             self.pairs += 1
+            if now >= self.next_read:
+                self.readback = [settings.read(s, k) for s in self.sensors for k in settings.DYNAMIC]
+                self.next_read = now + .5
+                self.trace.flush()
+            self.writer.writerow([color.timestamp, depth.timestamp] + settings.metadata(color)
+                                 + settings.metadata(depth) + self.readback)
         if now - self.tick >= .5:
             self.fps = self.count / (now - self.tick)
             self.tick, self.count = now, 0
             self.free = free_space()
+            if self.state == IDLE:
+                self.exposure_status()
             if self.path and self.free < MIN_GIB:
                 self.events.put(("log", "磁盘空间不足，正在自动结束录像。"))
                 self.commands.put("stop")
@@ -229,6 +285,20 @@ class App:
         self.interval.trace_add("write", self.show_rate)
         self.show_rate()
         self.highlight = label(options, "", 10)
+        exposure = bar()
+        label(exposure, "彩色曝光")
+        self.exposure_value = tk.StringVar(root)
+        self.exposure_input = tk.Entry(exposure, textvariable=self.exposure_value,
+                                       width=8, justify="center", font=(FONT, 11))
+        self.exposure_input.pack(side="left", padx=4)
+        self.exposure_input.bind("<Return>", lambda _: self.set_exposure(False))
+        self.manual_btn = tk.Button(exposure, text="应用手动值", command=lambda: self.set_exposure(False))
+        self.auto_btn = tk.Button(exposure, text="恢复自动", command=lambda: self.set_exposure(True))
+        for b in (self.manual_btn, self.auto_btn):
+            b.configure(bg="#285c94", fg="white", font=(FONT, 10), relief="flat", padx=10)
+            b.pack(side="left", padx=4)
+        self.exposure_label = label(exposure, "等待读取相机参数", 10, MUTED)
+        self.bounds = None
         controls = bar()
         self.buttons = {}
         for cmd, text, color in [
@@ -285,7 +355,20 @@ class App:
         except ValueError:
             self.rate.configure(text="请输入有效间隔，例如 0.5", fg="#ffad75")
 
+    def set_exposure(self, auto):
+        if self.busy or self.state != IDLE or not self.bounds:
+            return
+        try:
+            value = None if auto else float(self.exposure_value.get())
+        except ValueError:
+            self.log("请输入彩色曝光数值。")
+            return
+        self.camera.commands.put(("exposure", value))
+
     def refresh(self):
+        enabled = self.state == IDLE and not self.busy and self.bounds
+        for widget in (self.manual_btn, self.auto_btn, self.exposure_input):
+            widget.configure(state="normal" if enabled else "disabled")
         self.entry.configure(state="disabled" if self.busy or self.state in (REC, PAUSE) else "normal")
         allowed = {IDLE: {"record"}, REC: {"pause", "stop"}, PAUSE: {"record", "stop"},
                    OFF: {"connect"}}.get(self.state, set())
@@ -307,6 +390,7 @@ class App:
             except ValueError as exc:
                 self.log(str(exc))
                 return
+            self.camera.interval = self.clip_interval
             self.log(f"本段每 {self.clip_interval:g} 秒导出一组彩色图和深度图。")
         if cmd == "folder":
             try:
@@ -350,11 +434,24 @@ class App:
                 self.pending += 1
                 self.log(f"已加入图像导出队列，待完成 {self.pending} 段。")
                 self.exports.submit(self.export_clip, event[1], self.clip_interval)
+            elif event[0] == "exposure":
+                _, self.bounds, auto, current = event
+                text = "当前相机不支持调节彩色曝光"
+                if self.bounds and current is not None:
+                    lo, hi, step = self.bounds
+                    if not self.exposure_value.get() and self.root.focus_get() != self.exposure_input:
+                        self.exposure_value.set(f"{current:g}")
+                    mode = "自动" if auto else "手动"
+                    text = f"{mode}读数 {current:g}  ·  范围 {lo:g}～{hi:g}，步长 {step:g}  ·  录制期间锁定操作"
+                self.exposure_label.configure(text=text)
+                self.refresh()
             elif event[0] == "state":
                 self.state = event[1]
                 self.busy = self.closing
                 self.log(f"{self.state}  ·  {event[2]}")
                 if self.state == OFF:
+                    self.bounds = None
+                    self.exposure_label.configure(text="未连接")
                     self.highlight.configure(text="")
                     self.clear()
                     self.metrics.configure(text="无实时数据，可点击“重新连接”。")
